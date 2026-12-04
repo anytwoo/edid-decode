@@ -1,0 +1,56 @@
+name: Build edid-decode x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-x64:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+      - name: Restore and build Release x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'edid-x64'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          msbuild edid-decode.sln /restore /m /p:RestorePackagesConfig=true /p:Configuration=Release /p:Platform=x64 "/p:OutDir=$out\"
+          if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
+      - name: Inspect executable and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'edid-x64'
+          $exe = Join-Path $out 'edid-decode.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'edid-decode.exe not found in output' }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          if ($bytes.Length -lt 256 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { throw 'Not an MZ executable' }
+          $pe = [BitConverter]::ToInt32($bytes, 60)
+          if ($pe -lt 64 -or $pe -gt ($bytes.Length - 26)) { throw 'Invalid PE offset' }
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes, $pe + 24) -ne 0x20B) { throw 'Expected AMD64 PE32+ executable' }
+          $helpText = (& $exe --help 2>&1 | Out-String)
+          if ($helpText -notmatch '--check') { throw 'Decoder did not report --check option' }
+          $package = Join-Path $env:RUNNER_TEMP 'edid-package'
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $package
+          Get-ChildItem -LiteralPath $out -Filter '*.dll' -File | Copy-Item -Destination $package
+          Copy-Item -LiteralPath 'LICENSE' -Destination $package
+          $helpText | Set-Content -LiteralPath (Join-Path $package 'help.txt') -Encoding utf8
+          "Source commit: $(git rev-parse HEAD)`nArchitecture: AMD64 PE32+`nConfiguration: Release" | Set-Content -LiteralPath (Join-Path $package 'build-info.txt') -Encoding utf8
+          Get-ChildItem -LiteralPath $package -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))" } | Set-Content -LiteralPath (Join-Path $package 'SHA256.txt') -Encoding utf8
+      - name: Upload Windows x64 decoder
+        uses: actions/upload-artifact@v4
+        with:
+          name: edid-decode-windows-x64
+          path: ${{ runner.temp }}/edid-package/
+          if-no-files-found: error
+          retention-days: 7
